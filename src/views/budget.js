@@ -117,6 +117,7 @@ function renderThisMonth(container) {
     .join('');
 
   container.innerHTML = `
+    <p class="hint"><a href="#/budget-review">Edit this month's budget →</a>${budgetMonth.manuallyEdited ? ' (edited by hand)' : ''}</p>
     <h2>Balance</h2>
     <div class="card">
       <div class="row"><span>Opening (${monthKey}-01)</span><span>${formatCurrency(opening)}</span></div>

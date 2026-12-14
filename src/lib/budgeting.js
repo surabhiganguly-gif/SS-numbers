@@ -154,61 +154,62 @@ export function commitmentValue(commitments, name, atMonthKey) {
   return c ? effectiveValue(c.versions, atMonthKey) : 0;
 }
 
-function sumCommitmentValues(commitments, names, atMonthKey) {
-  return names.reduce((sum, name) => sum + commitmentValue(commitments, name, atMonthKey), 0);
-}
-
-function sumTrailingValues(transactions, names, atMonthKey) {
-  return names.reduce((sum, name) => sum + trailingAverage(transactions, name, atMonthKey), 0);
-}
-
 /**
  * Computes the full editable budget proposal for a month, triggered when a Salary
  * transaction is logged. All inputs are plain data — no store/db access.
  */
 export function computeBudgetProposal({
-  salaryAmount,
+  salaryAmount: autoSalary,
   atMonthKey,
   transactions,
   commitments,
   ccInstallmentPlans,
   goals, // [{ ...goal, requiredMonthlyContribution }]
   squeezeState,
+  // Values the user typed in by hand, keyed 'salary' | 'cc' | 'liquid' | 'sticky:<cat>' |
+  // 'trailing:<cat>' | 'squeeze:<cat>' | 'floor:<cat>' | 'fixedValue:<cat>' | 'goal:<id>'.
+  // A pinned value is used exactly as given; everything that depends on it (remaining balance,
+  // the Liquid Savings band, the shortfall waterfall on the *unpinned* goals) is recalculated.
+  overrides = {},
 }) {
+  const pinned = (key) => overrides[key] !== undefined && overrides[key] !== null;
+  const pin = (key, auto) => (pinned(key) ? Number(overrides[key]) : auto);
+
+  const salaryAmount = pin('salary', autoSalary);
   const stickyFixedBudgets = Object.fromEntries(
-    STICKY_FIXED_CATEGORIES.map((cat) => [cat, commitmentValue(commitments, cat, atMonthKey)])
+    STICKY_FIXED_CATEGORIES.map((cat) => [cat, pin(`sticky:${cat}`, commitmentValue(commitments, cat, atMonthKey))])
   );
   const trailingFixedBudgets = Object.fromEntries(
-    TRAILING_FIXED_CATEGORIES.map((cat) => [cat, trailingAverage(transactions, cat, atMonthKey)])
+    TRAILING_FIXED_CATEGORIES.map((cat) => [cat, pin(`trailing:${cat}`, trailingAverage(transactions, cat, atMonthKey))])
   );
-  const fixedCommitmentTotal =
-    sumCommitmentValues(commitments, STICKY_FIXED_CATEGORIES, atMonthKey) +
-    sumTrailingValues(transactions, TRAILING_FIXED_CATEGORIES, atMonthKey);
+  const sumOf = (obj) => Object.values(obj).reduce((a, b) => a + b, 0);
+  const fixedCommitmentTotal = sumOf(stickyFixedBudgets) + sumOf(trailingFixedBudgets);
 
-  const ccPaymentDue = computeCCPaymentDue({ transactions, ccInstallmentPlans, atMonthKey });
+  const ccPaymentDue = pin('cc', computeCCPaymentDue({ transactions, ccInstallmentPlans, atMonthKey }));
   const remainingBalance = salaryAmount - fixedCommitmentTotal - ccPaymentDue;
 
-  const floorTrailingTotal = FLOOR_TRAILING_CATEGORIES.reduce(
-    (sum, cat) => sum + trailingAverage(transactions, cat, atMonthKey),
-    0
+  const floorCategoryBudgets = Object.fromEntries(
+    FLOOR_TRAILING_CATEGORIES.map((cat) => [cat, pin(`floor:${cat}`, trailingAverage(transactions, cat, atMonthKey))])
   );
   const fixedValueBudgets = Object.fromEntries(
-    FIXED_VALUE_CATEGORIES.map((cat) => [cat, commitmentValue(commitments, cat, atMonthKey)])
+    FIXED_VALUE_CATEGORIES.map((cat) => [cat, pin(`fixedValue:${cat}`, commitmentValue(commitments, cat, atMonthKey))])
   );
-  const fixedValueTotal = Object.values(fixedValueBudgets).reduce((a, b) => a + b, 0);
   const squeezeFraction = squeezeState.squeezePct / 100;
-  const squeezeCategoryBudgets = {};
-  let squeezeCategoryTotal = 0;
-  for (const cat of SQUEEZE_CATEGORIES) {
-    const budget = trailingAverage(transactions, cat, atMonthKey) * squeezeFraction;
-    squeezeCategoryBudgets[cat] = budget;
-    squeezeCategoryTotal += budget;
-  }
+  const squeezeCategoryBudgets = Object.fromEntries(
+    SQUEEZE_CATEGORIES.map((cat) => [cat, pin(`squeeze:${cat}`, trailingAverage(transactions, cat, atMonthKey) * squeezeFraction)])
+  );
 
-  const variableSpendFloor = floorTrailingTotal + fixedValueTotal + squeezeCategoryTotal;
+  const variableSpendFloor = sumOf(floorCategoryBudgets) + sumOf(fixedValueBudgets) + sumOf(squeezeCategoryBudgets);
 
-  const goalContributions = goals.map((g) => ({ goalId: g.id, amount: g.requiredMonthlyContribution }));
-  const idealGoalTotal = goalContributions.reduce((s, g) => s + g.amount, 0);
+  // Goals the user typed in are exempt from any automatic cut; the rest follow the usual rules.
+  const goalContributions = goals.map((g) => ({
+    goalId: g.id,
+    amount: pin(`goal:${g.id}`, g.requiredMonthlyContribution),
+    pinned: pinned(`goal:${g.id}`),
+  }));
+  const pinnedGoalTotal = goalContributions.filter((g) => g.pinned).reduce((s, g) => s + g.amount, 0);
+  const unpinnedGoalTotal = goalContributions.filter((g) => !g.pinned).reduce((s, g) => s + g.amount, 0);
+  const idealGoalTotal = pinnedGoalTotal + unpinnedGoalTotal;
 
   const rawLiquidPct =
     remainingBalance > 0
@@ -216,20 +217,35 @@ export function computeBudgetProposal({
       : LIQUID_SAVINGS_MIN_PCT;
   const idealLiquidPct = Math.min(LIQUID_SAVINGS_MAX_PCT, Math.max(LIQUID_SAVINGS_MIN_PCT, rawLiquidPct));
 
-  const resolved = resolveShortfall({
-    salary: salaryAmount,
-    fixedTotal: fixedCommitmentTotal,
-    ccPaymentDue,
-    idealGoalTotal,
-    idealLiquidPct,
-    remainingBalance,
-  });
+  let resolved;
+  if (pinned('liquid')) {
+    // Liquid Savings fixed by the user: only the unpinned goals give way, if they must.
+    const liquidAmount = Number(overrides.liquid);
+    const available = salaryAmount - fixedCommitmentTotal - ccPaymentDue - pinnedGoalTotal - liquidAmount;
+    const scale = unpinnedGoalTotal <= 0 || available >= unpinnedGoalTotal ? 1 : Math.max(0, available / unpinnedGoalTotal);
+    resolved = {
+      liquidPct: remainingBalance > 0 ? liquidAmount / remainingBalance : 0,
+      liquidAmount,
+      goalScaleFactor: scale,
+      stage: scale === 1 ? 'none' : scale >= 0.5 ? 'goals-cut' : 'goals-reduced-further',
+    };
+  } else {
+    resolved = resolveShortfall({
+      salary: salaryAmount,
+      // Pinned goals are committed money, so they come off the top just like fixed costs.
+      fixedTotal: fixedCommitmentTotal + pinnedGoalTotal,
+      ccPaymentDue,
+      idealGoalTotal: unpinnedGoalTotal,
+      idealLiquidPct,
+      remainingBalance,
+    });
+  }
 
   const finalGoalContributions = goalContributions.map((gc) => ({
-    ...gc,
-    amount: gc.amount * resolved.goalScaleFactor,
+    goalId: gc.goalId,
+    amount: gc.pinned ? gc.amount : gc.amount * resolved.goalScaleFactor,
   }));
-  const goalContributionTotal = idealGoalTotal * resolved.goalScaleFactor;
+  const goalContributionTotal = finalGoalContributions.reduce((s, g) => s + g.amount, 0);
   const unresolvedShortfall = Math.max(
     0,
     fixedCommitmentTotal + ccPaymentDue + goalContributionTotal + resolved.liquidAmount - salaryAmount
@@ -246,9 +262,7 @@ export function computeBudgetProposal({
     variableSpendFloor,
     squeezePct: squeezeState.squeezePct,
     squeezeCategoryBudgets,
-    floorCategoryBudgets: Object.fromEntries(
-      FLOOR_TRAILING_CATEGORIES.map((cat) => [cat, trailingAverage(transactions, cat, atMonthKey)])
-    ),
+    floorCategoryBudgets,
     fixedValueBudgets,
     goalContributions: finalGoalContributions,
     goalContributionTotal,

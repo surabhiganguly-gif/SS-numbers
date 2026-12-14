@@ -1,4 +1,4 @@
-const CACHE_NAME = 'finance-tracker-v15';
+const CACHE_NAME = 'finance-tracker-v16';
 const APP_SHELL = [
   './',
   './index.html',
@@ -13,6 +13,7 @@ const APP_SHELL = [
   './src/lib/categories.js',
   './src/lib/budgeting.js',
   './src/lib/budgetMonthOps.js',
+  './src/lib/budgetEdit.js',
   './src/lib/id.js',
   './src/lib/bankBalance.js',
   './src/lib/creditCard.js',
